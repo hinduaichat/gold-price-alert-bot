@@ -1,0 +1,39 @@
+name: watchdog
+
+# Checks every 15 minutes that a bot run is active and restarts the chain
+# only if it died. Never cancels a healthy run.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: restart the bot if the chain died
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          active=$(gh run list --workflow bot.yml --repo "$GITHUB_REPOSITORY" \
+            --json status --jq '[.[] | select(.status == "in_progress" or .status == "queued")] | length')
+          echo "active bot runs: $active"
+          if [ "$active" -gt 0 ]; then
+            echo "chain alive, nothing to do"
+            exit 0
+          fi
+          updated=$(gh run list --workflow bot.yml --repo "$GITHUB_REPOSITORY" \
+            --limit 1 --json updatedAt --jq '.[0].updatedAt')
+          age_min=$(( ( $(date +%s) - $(date -d "$updated" +%s) ) / 60 ))
+          echo "last bot run ended ${age_min} min ago"
+          if [ "$age_min" -ge 5 ]; then
+            gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref main
+            echo "chain dead, restarted"
+          fi

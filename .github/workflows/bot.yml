@@ -1,0 +1,42 @@
+name: bot
+
+# bot.py runs for 50 minutes, commits state and exits; the retrigger step
+# starts the next run, so the bot runs around the clock. watchdog.yml
+# restarts the chain if it ever dies. The concurrency group keeps a single
+# bot instance polling Telegram.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: bot
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: run bot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          RUN_MINUTES: "50"
+        run: python bot.py
+
+      - name: retrigger
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 15
+          gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref main

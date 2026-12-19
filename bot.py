@@ -42,17 +42,17 @@ METAL_NAMES = {"XAU": "gold", "XAG": "silver"}
 PIP = {"XAU": 0.10, "XAG": 0.01}   # USD per pip
 DEFAULT_NEAR_PIPS = 50
 
-# /add chart: public daily history for the 30-day seed, and the bot's
-# own hourly samples as the self-contained fallback
+# /add chart: public hourly history for the 30-day seed, and the bot's
+# own price samples as the self-contained fallback
 COINGECKO_CHART = ("https://api.coingecko.com/api/v3/coins/pax-gold/"
-                   "market_chart?vs_currency=usd&days=30&interval=daily")
+                   "market_chart?vs_currency=usd&days=30")
 YAHOO_CHART = ("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
                "?range=1mo&interval=1d")
 STOOQ_CSV = "https://stooq.com/q/d/l/?s={ticker}&i=d"
 YAHOO_TICKERS = {"XAU": "GC=F", "XAG": "SI=F"}
 STOOQ_TICKERS = {"XAU": "xauusd", "XAG": "xagusd"}
-HISTORY_KEEP = 720          # hourly samples kept, ~30 days
-SAMPLE_MIN_GAP = 3600       # s between stored samples
+HISTORY_KEEP = 720          # points kept per metal
+SAMPLE_MIN_GAP = 300        # s between stored samples
 
 LEVEL_ABOVE = {"above", "over", ">", ">=", "\u2265", "higher"}
 LEVEL_BELOW = {"below", "under", "<", "<=", "\u2264", "lower"}
@@ -198,7 +198,7 @@ def get_price(symbol):
 # ------------------------------------------------------------------ charts
 
 def remember_price(state, symbol, price):
-    """Store an hourly sample of every price we see, for the /add chart."""
+    """Store a sample of every price we see, for the /add chart."""
     hist = state.setdefault("history", {}).setdefault(symbol, [])
     now = time.time()
     if hist and now - hist[-1][0] < SAMPLE_MIN_GAP:
@@ -209,16 +209,16 @@ def remember_price(state, symbol, price):
 
 
 def coingecko_history(symbol):
-    """Daily gold closes via PAXG, a token that tracks one troy ounce;
+    """Hourly gold prices via PAXG, a token that tracks one troy ounce;
     no key needed and friendly to datacenter IPs."""
     if symbol != "XAU":
         return []
     try:
-        data = http_json(COINGECKO_CHART, timeout=8, retries=1)
+        data = http_json(COINGECKO_CHART, timeout=10, retries=1)
         points = [(int(ms) / 1000, float(p))
                   for ms, p in (data.get("prices") or []) if p]
         log(f"chart history: {len(points)} point(s) from coingecko")
-        return points[-30:]
+        return points[-HISTORY_KEEP:]
     except Exception as e:
         log(f"chart history: coingecko failed ({e})")
         return []
@@ -269,10 +269,10 @@ def stooq_history(symbol):
 
 
 def fetch_history(symbol, state):
-    """(epoch, price) points for the chart: own samples once there are
-    two days of them, else public daily data, else whatever we have."""
+    """(epoch, price) points for the chart: our own samples once they
+    span a full day, else public hourly data, else whatever we have."""
     own = [(p[0], p[1]) for p in state.get("history", {}).get(symbol, [])]
-    if len(own) >= 48:
+    if len(own) >= 5 and own[-1][0] - own[0][0] >= 86400:
         return own[-HISTORY_KEEP:]
     for source in (coingecko_history, yahoo_history, stooq_history):
         points = source(symbol)
@@ -350,16 +350,20 @@ def draw_chart(symbol, price, levels, points):
     pad = (hi - lo) * 0.06 or 1.0
     ax.set_ylim(lo - pad, hi + pad)
 
-    ax.plot(times, closes, color=color, linewidth=2.0, zorder=3,
+    ax.plot(times, closes, color=color, linewidth=1.8, zorder=3,
             solid_capstyle="round")
+    ax.plot(times[-1], closes[-1], "o", color=color, markersize=4.5, zorder=4)
     ax.fill_between(times, closes, lo - pad, color=color, alpha=0.07, zorder=1)
     ax.axhline(price, color="#c0392b", linewidth=1.1, alpha=0.85, zorder=2)
-    for level in all_levels:
-        ax.axhline(level, color="#7a7a7a", linewidth=0.8,
-                   linestyle=(0, (3, 3)), zorder=2)
-        ax.annotate(f"${fmt.format(level)}", xy=(1.006, level),
-                    xycoords=("axes fraction", "data"), va="center",
-                    fontsize=8.5, color="#555555", annotation_clip=False)
+
+    # level lines: \u25bc marks alerts below the live price, \u25b2 above it
+    for arrow, group in (("\u25bc", levels[0]), ("\u25b2", levels[1])):
+        for level in group:
+            ax.axhline(level, color="#7a7a7a", linewidth=0.8,
+                       linestyle=(0, (3, 3)), zorder=2)
+            ax.annotate(f"{arrow} ${fmt.format(level)}", xy=(1.006, level),
+                        xycoords=("axes fraction", "data"), va="center",
+                        fontsize=8.5, color="#555555", annotation_clip=False)
     ax.annotate(f"now ${fmt.format(price)}", xy=(1.006, price),
                 xycoords=("axes fraction", "data"), va="center",
                 fontsize=9, color="#c0392b", annotation_clip=False)
@@ -377,7 +381,8 @@ def draw_chart(symbol, price, levels, points):
     hours = (times[-1] - times[0]).total_seconds() / 3600
     span = f"last {max(1, round(hours))} hours" if hours < 48 \
         else f"last {round(hours / 24)} days"
-    ax.set_title(f"{name.capitalize()} ({symbol}/USD), {span}",
+    chg = (closes[-1] / closes[0] - 1) * 100
+    ax.set_title(f"{name.capitalize()} ({symbol}/USD), {span} · {chg:+.1f}%",
                  fontsize=12, loc="left", pad=10)
 
     out = Path(tempfile.gettempdir()) / f"chart_{symbol}.png"
@@ -609,9 +614,10 @@ def add_level_alert(chat_id, state, symbol, level, direction, near_pips=None):
     state["next_id"] += 1
     state["alerts"].append(alert)
     arrow = "\u2265" if direction == "above" else "\u2264"
+    side = "on the rise" if direction == "above" else "on the fall"
     band = near_pips * PIP[symbol]
     send(chat_id, f"Alert #{alert['id']} set — {METAL_NAMES[symbol]} {arrow} "
-                  f"{fmt_money(level)}.\n"
+                  f"{fmt_money(level)}, fires {side}.\n"
                   f"Heads-up once price is within {near_pips:g} pips "
                   f"({fmt_money(band)}), then a ping on the cross.")
     commit_state(state, f"alert #{alert['id']} set")
@@ -655,9 +661,11 @@ def cmd_add(chat_id, state, symbol="XAU"):
     if price is None:
         send(chat_id, "Couldn't fetch the price — try again in a moment.")
         return
+    remember_price(state, symbol, price)
     levels = pick_levels(symbol, price)
     caption = (f"{METAL_NAMES[symbol].capitalize()} at {fmt_money(price)} — "
-               f"tap a level to arm an alert (\u270e to type one).")
+               f"\u25b2 levels above the price, \u25bc below; tap to arm "
+               f"(\u270e to type one).")
     buttons = level_buttons(symbol, levels)
     points = fetch_history(symbol, state)
     chart = draw_chart(symbol, price, levels, points)

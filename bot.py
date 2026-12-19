@@ -119,8 +119,9 @@ def tg_call(method, **params):
 
 
 def send(chat_id, text):
+    # plain text: parse_mode would reject literal "<id>" etc. in the help
     tg_call("sendMessage", chat_id=chat_id, text=text,
-            parse_mode="HTML", disable_web_page_preview=True)
+            disable_web_page_preview=True)
 
 
 def get_price(symbol):

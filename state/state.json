@@ -1,5 +1,7 @@
 {
   "alerts": [],
+  "history": {},
   "next_id": 3,
-  "offset": 322022245
+  "offset": 322022246,
+  "pending": {}
 }

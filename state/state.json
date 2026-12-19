@@ -3,5 +3,9 @@
   "history": {},
   "next_id": 3,
   "offset": 322022246,
-  "pending": {}
+  "pending": {
+    "8623076450": {
+      "symbol": "XAU"
+    }
+  }
 }

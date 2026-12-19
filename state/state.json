@@ -12,8 +12,15 @@
       "warned": false
     }
   ],
-  "history": {},
+  "history": {
+    "XAU": [
+      [
+        1797677483.7684512,
+        3657.75
+      ]
+    ]
+  },
   "next_id": 4,
-  "offset": 322022247,
+  "offset": 322022248,
   "pending": {}
 }

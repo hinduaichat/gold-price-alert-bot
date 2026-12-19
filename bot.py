@@ -214,7 +214,7 @@ def coingecko_history(symbol):
     if symbol != "XAU":
         return []
     try:
-        data = http_json(COINGECKO_CHART, timeout=10, retries=1)
+        data = http_json(COINGECKO_CHART, timeout=10, retries=2)
         points = [(int(ms) / 1000, float(p))
                   for ms, p in (data.get("prices") or []) if p]
         log(f"chart history: {len(points)} point(s) from coingecko")
@@ -268,16 +268,26 @@ def stooq_history(symbol):
         return []
 
 
+_history_cache = {}   # symbol -> {"points": [(epoch, price)], "at": stamp}
+
+
 def fetch_history(symbol, state):
     """(epoch, price) points for the chart: our own samples once they
-    span a full day, else public hourly data, else whatever we have."""
+    span a full day, else public hourly data (cached for an hour, so a
+    rate-limited API can't break /add), else whatever we have."""
     own = [(p[0], p[1]) for p in state.get("history", {}).get(symbol, [])]
     if len(own) >= 5 and own[-1][0] - own[0][0] >= 86400:
         return own[-HISTORY_KEEP:]
+    hit = _history_cache.get(symbol)
+    if hit and time.time() - hit["at"] < 3600:
+        return hit["points"]
     for source in (coingecko_history, yahoo_history, stooq_history):
         points = source(symbol)
         if len(points) >= 5:
+            _history_cache[symbol] = {"points": points, "at": time.time()}
             return points
+    if hit:
+        return hit["points"]     # past its hour, but real beats nothing
     return own
 
 
@@ -322,10 +332,20 @@ def level_buttons(symbol, levels):
     return rows
 
 
+def anchor(points, price):
+    """Shift a public series so it ends at the live spot price, keeping
+    every real move (PAXG can drift a bit off spot, e.g. weekends)."""
+    if not points:
+        return points
+    shift = price - points[-1][1]
+    return [(t, p + shift) for t, p in points]
+
+
 def draw_chart(symbol, price, levels, points):
     """Render the /add chart PNG, or None when there isn't enough data."""
     if len(points) < 5:
         return None
+    points = anchor(points, price)
     try:
         import matplotlib
         matplotlib.use("Agg")

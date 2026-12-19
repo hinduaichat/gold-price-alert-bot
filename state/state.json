@@ -22,5 +22,9 @@
   },
   "next_id": 4,
   "offset": 322022248,
-  "pending": {}
+  "pending": {
+    "8623076450": {
+      "symbol": "XAU"
+    }
+  }
 }

@@ -10,8 +10,19 @@
       "price": 3800.0,
       "symbol": "XAU",
       "warned": false
+    },
+    {
+      "chat_id": 8623076450,
+      "created": 1797655451.803695,
+      "direction": "above",
+      "id": 2,
+      "kind": "level",
+      "near_pips": 50,
+      "price": 3700.0,
+      "symbol": "XAU",
+      "warned": false
     }
   ],
-  "next_id": 2,
+  "next_id": 3,
   "offset": 322022236
 }

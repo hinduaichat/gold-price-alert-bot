@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """XauAltBot — Telegram gold & silver price alerts.
 
-Standard library only. Alert state lives in state/state.json and is pushed
+Standard library only (the workflow pip-installs matplotlib for the
+/add chart). Alert state lives in state/state.json and is pushed
 back to this repository after every change, so the next workflow run
 resumes where this one ended. The process runs for RUN_MINUTES and exits;
 the workflow starts the next run.
 """
 
 import json
+import math
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib import request as urlrequest
@@ -37,6 +41,16 @@ METAL_ALIASES = {"gold": "XAU", "xau": "XAU", "silver": "XAG", "xag": "XAG"}
 METAL_NAMES = {"XAU": "gold", "XAG": "silver"}
 PIP = {"XAU": 0.10, "XAG": 0.01}   # USD per pip
 DEFAULT_NEAR_PIPS = 50
+
+# /add chart: public daily history for the 30-day seed, and the bot's
+# own hourly samples as the self-contained fallback
+YAHOO_CHART = ("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+               "?range=1mo&interval=1d")
+STOOQ_CSV = "https://stooq.com/q/d/l/?s={ticker}&i=d"
+YAHOO_TICKERS = {"XAU": "GC=F", "XAG": "SI=F"}
+STOOQ_TICKERS = {"XAU": "xauusd", "XAG": "xagusd"}
+HISTORY_KEEP = 720          # hourly samples kept, ~30 days
+SAMPLE_MIN_GAP = 3600       # s between stored samples
 
 LEVEL_ABOVE = {"above", "over", ">", ">=", "\u2265", "higher"}
 LEVEL_BELOW = {"below", "under", "<", "<=", "\u2264", "lower"}
@@ -127,6 +141,46 @@ def send(chat_id, text, buttons=None):
     return tg_call("sendMessage", **params)
 
 
+def tg_upload(method, file_field, file_path, fields):
+    """POST a multipart form (files can't travel as JSON)."""
+    boundary = "----xau-alt-bot-" + uuid.uuid4().hex
+    body = bytearray()
+
+    def add_field(name, value):
+        body.extend(f'--{boundary}\r\nContent-Disposition: form-data; '
+                    f'name="{name}"\r\n\r\n{value}\r\n'.encode())
+
+    for name, value in fields.items():
+        add_field(name, value)
+    mime = "image/png" if str(file_path).endswith(".png") \
+        else "application/octet-stream"
+    body.extend(f'--{boundary}\r\nContent-Disposition: form-data; '
+                f'name="{file_field}"; filename="{Path(file_path).name}"\r\n'
+                f'Content-Type: {mime}\r\n\r\n'.encode())
+    body.extend(Path(file_path).read_bytes())
+    body.extend(f'\r\n--{boundary}--\r\n'.encode())
+    try:
+        req = urlrequest.Request(TELEGRAM_API + "/" + method, data=bytes(body),
+                                 headers={"User-Agent": "XauAltBot/1.0",
+                                          "Content-Type":
+                                          f"multipart/form-data; boundary={boundary}"})
+        with urlrequest.urlopen(req, timeout=60) as resp:
+            out = json.loads(resp.read().decode("utf-8"))
+        if out.get("ok"):
+            return out["result"]
+        log(f"telegram {method} error: {out.get('description')}")
+    except Exception as e:
+        log(f"telegram {method} failed: {e}")
+    return None
+
+
+def send_photo(chat_id, path, caption, buttons=None):
+    fields = {"chat_id": str(chat_id), "caption": caption}
+    if buttons:
+        fields["reply_markup"] = json.dumps({"inline_keyboard": buttons})
+    return tg_upload("sendPhoto", "photo", path, fields)
+
+
 def get_price(symbol):
     try:
         data = http_json(GOLD_API.format(symbol=symbol), timeout=15, retries=2)
@@ -139,10 +193,186 @@ def get_price(symbol):
     return None
 
 
+# ------------------------------------------------------------------ charts
+
+def remember_price(state, symbol, price):
+    """Store an hourly sample of every price we see, for the /add chart."""
+    hist = state.setdefault("history", {}).setdefault(symbol, [])
+    now = time.time()
+    if hist and now - hist[-1][0] < SAMPLE_MIN_GAP:
+        return
+    hist.append([now, price])
+    if len(hist) > HISTORY_KEEP:
+        del hist[:len(hist) - HISTORY_KEEP]
+
+
+def yahoo_history(symbol):
+    """Daily closes from Yahoo's chart endpoint; needs no key."""
+    try:
+        data = http_json(YAHOO_CHART.format(ticker=YAHOO_TICKERS[symbol]),
+                         timeout=5, retries=1)
+        result = data["chart"]["result"][0]
+        stamps = result.get("timestamp") or []
+        closes = (result.get("indicators", {}).get("quote") or [{}])[0] \
+            .get("close") or []
+        points = [(t, float(c)) for t, c in zip(stamps, closes) if c]
+        log(f"chart history: {len(points)} point(s) from yahoo")
+        return points[-30:]
+    except Exception as e:
+        log(f"chart history: yahoo failed ({e})")
+        return []
+
+
+def stooq_history(symbol):
+    """Daily closes as CSV from stooq.com; needs no key."""
+    try:
+        req = urlrequest.Request(STOOQ_CSV.format(ticker=STOOQ_TICKERS[symbol]),
+                                 headers={"User-Agent": "XauAltBot/1.0"})
+        with urlrequest.urlopen(req, timeout=5) as resp:
+            text = resp.read().decode("utf-8", "replace")
+        points = []
+        for line in text.splitlines()[1:]:
+            cols = line.split(",")
+            if len(cols) < 5:
+                continue
+            try:
+                day = datetime.strptime(cols[0], "%Y-%m-%d")
+                close = float(cols[4])
+            except ValueError:
+                continue
+            if close > 0:
+                points.append(
+                    (day.replace(tzinfo=timezone.utc).timestamp(), close))
+        log(f"chart history: {len(points)} point(s) from stooq")
+        return points[-30:]
+    except Exception as e:
+        log(f"chart history: stooq failed ({e})")
+        return []
+
+
+def fetch_history(symbol, state):
+    """(epoch, price) points for the chart: own samples once there are
+    two days of them, else public daily data, else whatever we have."""
+    own = [(p[0], p[1]) for p in state.get("history", {}).get(symbol, [])]
+    if len(own) >= 48:
+        return own[-HISTORY_KEEP:]
+    for source in (yahoo_history, stooq_history):
+        points = source(symbol)
+        if len(points) >= 5:
+            return points
+    return own
+
+
+def level_step(symbol):
+    """Round-level spacing for the /add picker: $25 gold, $0.50 silver."""
+    return 25.0 if symbol == "XAU" else 0.5
+
+
+def pick_levels(symbol, price):
+    """Six round levels around the price: three below, three above."""
+    step = level_step(symbol)
+
+    def rounded(value):
+        return round(value, 2)
+
+    floor = math.floor(price / step) * step
+    below = [rounded(floor - i * step) for i in range(4)
+             if price - (floor - i * step) >= 0.2 * step][:3]
+    ceil = math.ceil(price / step) * step
+    above = [rounded(ceil + i * step) for i in range(4)
+             if (ceil + i * step) - price >= 0.2 * step][:3]
+    return below, above
+
+
+def level_buttons(symbol, levels):
+    """Keyboard for /add: the six levels, plus typed-input and metal swap."""
+    below, above = levels
+    fmt = "{:,.0f}" if symbol == "XAU" else "{:,.2f}"
+    rows = []
+    if below:
+        rows.append([{"text": f"\u25bc ${fmt.format(l)}",
+                      "callback_data": f"lvl {symbol} {l:g}"} for l in below])
+    if above:
+        rows.append([{"text": f"\u25b2 ${fmt.format(l)}",
+                      "callback_data": f"lvl {symbol} {l:g}"} for l in above])
+    other = "XAG" if symbol == "XAU" else "XAU"
+    rows.append([
+        {"text": "\u270e Type a level", "callback_data": f"custom {symbol}"},
+        {"text": f"\u21c4 {METAL_NAMES[other].capitalize()}",
+         "callback_data": f"chart {other}"},
+    ])
+    return rows
+
+
+def draw_chart(symbol, price, levels, points):
+    """Render the /add chart PNG, or None when there isn't enough data."""
+    if len(points) < 5:
+        return None
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import matplotlib.dates as mdates
+        from matplotlib.ticker import FuncFormatter
+    except Exception as e:
+        log(f"chart: matplotlib unavailable ({e})")
+        return None
+
+    times = [datetime.fromtimestamp(t, tz=timezone.utc) for t, _ in points]
+    closes = [p for _, p in points]
+    name = METAL_NAMES[symbol]
+    color = "#b8860b" if symbol == "XAU" else "#607d8b"
+    fmt = "{:,.0f}" if symbol == "XAU" else "{:,.2f}"
+
+    fig, ax = plt.subplots(figsize=(10.0, 5.2), dpi=120)
+    fig.subplots_adjust(left=0.09, right=0.91, top=0.90, bottom=0.11)
+    all_levels = [l for l in levels[0] + levels[1]]
+    lo = min(min(closes), min(all_levels))
+    hi = max(max(closes), max(all_levels))
+    pad = (hi - lo) * 0.06 or 1.0
+    ax.set_ylim(lo - pad, hi + pad)
+
+    ax.plot(times, closes, color=color, linewidth=2.0, zorder=3,
+            solid_capstyle="round")
+    ax.fill_between(times, closes, lo - pad, color=color, alpha=0.07, zorder=1)
+    ax.axhline(price, color="#c0392b", linewidth=1.1, alpha=0.85, zorder=2)
+    for level in all_levels:
+        ax.axhline(level, color="#7a7a7a", linewidth=0.8,
+                   linestyle=(0, (3, 3)), zorder=2)
+        ax.annotate(f"${fmt.format(level)}", xy=(1.006, level),
+                    xycoords=("axes fraction", "data"), va="center",
+                    fontsize=8.5, color="#555555", annotation_clip=False)
+    ax.annotate(f"now ${fmt.format(price)}", xy=(1.006, price),
+                xycoords=("axes fraction", "data"), va="center",
+                fontsize=9, color="#c0392b", annotation_clip=False)
+
+    ax.yaxis.set_major_formatter(FuncFormatter(
+        lambda v, _: f"{v:,.2f}" if symbol == "XAG" else f"{v:,.0f}"))
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=8))
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(
+        mdates.AutoDateLocator()))
+    ax.grid(axis="y", color="#dddddd", linewidth=0.6)
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.spines["bottom"].set_color("#bbbbbb")
+    hours = (times[-1] - times[0]).total_seconds() / 3600
+    span = f"last {max(1, round(hours))} hours" if hours < 48 \
+        else f"last {round(hours / 24)} days"
+    ax.set_title(f"{name.capitalize()} ({symbol}/USD), {span}",
+                 fontsize=12, loc="left", pad=10)
+
+    out = Path(tempfile.gettempdir()) / f"chart_{symbol}.png"
+    fig.savefig(out)
+    plt.close(fig)
+    return out
+
+
 # ------------------------------------------------------------------ state
 
 def default_state():
-    return {"offset": 0, "next_id": 1, "alerts": []}
+    return {"offset": 0, "next_id": 1, "alerts": [],
+            "history": {}, "pending": {}}
 
 
 def load_state():
@@ -153,6 +383,8 @@ def load_state():
     state.setdefault("offset", 0)
     state.setdefault("next_id", 1)
     state.setdefault("alerts", [])
+    state.setdefault("history", {})
+    state.setdefault("pending", {})
     return state
 
 
@@ -299,6 +531,7 @@ def parse_alert(args):
 def cmd_start(chat_id):
     send(chat_id, (
         "XauAltBot — gold & silver price alerts, free and always on.\n\n"
+        "/add — chart with tappable levels, pick one to arm an alert\n"
         "/price — live prices\n"
         "/alert above 2700 — ping when gold reaches $2,700\n"
         "/alert below 2650 — ping when gold falls to $2,650\n"
@@ -315,6 +548,7 @@ def cmd_start(chat_id):
 def cmd_help(chat_id):
     send(chat_id, (
         "Commands:\n"
+        "/add — chart of recent prices, tap a level to arm it\n"
         "/price — live gold & silver prices\n"
         "/alert above|below <price> [near <pips>] [gold|silver]\n"
         "  /alert above 2700\n"
@@ -344,6 +578,28 @@ def cmd_price(chat_id):
     send(chat_id, "\n".join(lines))
 
 
+def add_level_alert(chat_id, state, symbol, level, direction, near_pips=None):
+    """Create a level alert — shared by /alert, /add taps and typed levels."""
+    if near_pips is None:
+        near_pips = DEFAULT_NEAR_PIPS
+    alert = {"id": state["next_id"], "chat_id": chat_id, "kind": "level",
+             "symbol": symbol, "direction": direction, "price": level,
+             "near_pips": near_pips, "warned": False, "created": time.time()}
+    if find_alert(state, alert) is not None:
+        send(chat_id, "You already have this alert:\n" + describe(alert, None))
+        return None
+    state["next_id"] += 1
+    state["alerts"].append(alert)
+    arrow = "\u2265" if direction == "above" else "\u2264"
+    band = near_pips * PIP[symbol]
+    send(chat_id, f"Alert #{alert['id']} set — {METAL_NAMES[symbol]} {arrow} "
+                  f"{fmt_money(level)}.\n"
+                  f"Heads-up once price is within {near_pips:g} pips "
+                  f"({fmt_money(band)}), then a ping on the cross.")
+    commit_state(state, f"alert #{alert['id']} set")
+    return alert
+
+
 def cmd_alert(chat_id, args, state):
     spec = parse_alert(args)
     if spec is None:
@@ -371,22 +627,26 @@ def cmd_alert(chat_id, args, state):
         commit_state(state, f"alert #{alert['id']} set")
         return
 
-    alert = {"id": state["next_id"], "chat_id": chat_id, "kind": "level",
-             "symbol": spec["symbol"], "direction": spec["direction"],
-             "price": spec["value"], "near_pips": spec["near"],
-             "warned": False, "created": time.time()}
-    if find_alert(state, alert) is not None:
-        send(chat_id, "You already have this alert:\n" + describe(alert, None))
+    add_level_alert(chat_id, state, spec["symbol"], spec["value"],
+                    spec["direction"], spec["near"])
+
+
+def cmd_add(chat_id, state, symbol="XAU"):
+    """Chart with tappable levels: /add is the quickest way to arm one."""
+    price = get_price(symbol)
+    if price is None:
+        send(chat_id, "Couldn't fetch the price — try again in a moment.")
         return
-    state["next_id"] += 1
-    state["alerts"].append(alert)
-    arrow = "\u2265" if alert["direction"] == "above" else "\u2264"
-    band = alert["near_pips"] * PIP[alert["symbol"]]
-    send(chat_id, f"Alert #{alert['id']} set — {METAL_NAMES[alert['symbol']]} {arrow} "
-                  f"{fmt_money(alert['price'])}.\n"
-                  f"Heads-up once price is within {alert['near_pips']:g} pips "
-                  f"({fmt_money(band)}), then a ping on the cross.")
-    commit_state(state, f"alert #{alert['id']} set")
+    levels = pick_levels(symbol, price)
+    caption = (f"{METAL_NAMES[symbol].capitalize()} at {fmt_money(price)} — "
+               f"tap a level to arm an alert (\u270e to type one).")
+    buttons = level_buttons(symbol, levels)
+    points = fetch_history(symbol, state)
+    chart = draw_chart(symbol, price, levels, points)
+    if chart:
+        send_photo(chat_id, chart, caption, buttons)
+    else:
+        send(chat_id, caption + "\n(chart building, levels below)", buttons=buttons)
 
 
 def button_label(alert):
@@ -439,13 +699,53 @@ def cmd_delete(chat_id, args, state):
 
 
 def handle_callback(query, state):
-    """A tap on a delete button under an /alerts listing."""
+    """A tap on a button under /alerts or /add."""
     data = query.get("data") or ""
     message = query.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id") \
         or (query.get("from") or {}).get("id")
     if not chat_id:
         return
+
+    def answer(toast=""):
+        if query.get("id"):
+            tg_call("answerCallbackQuery", callback_query_id=query["id"],
+                    text=toast)
+
+    # /add: arm the tapped level, direction from the live price
+    if data.startswith("lvl "):
+        parts = data.split()
+        try:
+            symbol, level = parts[1], float(parts[2])
+        except (IndexError, ValueError):
+            answer()
+            return
+        price = get_price(symbol)
+        if price is None:
+            answer("Couldn't fetch the price — try again")
+            return
+        direction = "above" if level > price else "below"
+        alert = add_level_alert(chat_id, state, symbol, level, direction)
+        answer(f"Alert #{alert['id']} armed" if alert
+               else "Already have this one")
+        return
+
+    # /add: the user wants to type a level instead
+    if data.startswith("custom "):
+        symbol = data.split()[1]
+        state["pending"][str(chat_id)] = {"symbol": symbol}
+        commit_state(state, "awaiting level input")
+        answer()
+        send(chat_id, "Send the level — just the number "
+                      "(e.g. 3850 or 3850.5).")
+        return
+
+    # /add: swap the chart to the other metal
+    if data.startswith("chart "):
+        answer()
+        cmd_add(chat_id, state, data.split()[1])
+        return
+
     toast = ""
     changed = False
     if data == "delall":
@@ -484,6 +784,17 @@ def handle_callback(query, state):
                 reply_markup={"inline_keyboard": rows or []})
 
 
+def parse_level(text):
+    """A bare number the user typed as a level, or None."""
+    try:
+        value = float(text.replace(",", "").replace("$", ""))
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
 def handle_update(update, state):
     if "callback_query" in update:
         handle_callback(update["callback_query"], state)
@@ -492,24 +803,50 @@ def handle_update(update, state):
     chat_id = message.get("chat", {}).get("id")
     if not chat_id:
         return
-    parts = (message.get("text") or "").strip().split()
+    text = (message.get("text") or "").strip()
+    parts = text.split()
     cmd = parts[0].split("@")[0].lower() if parts else ""
     args = parts[1:]
 
-    if cmd == "/start":
-        cmd_start(chat_id)
-    elif cmd == "/help":
-        cmd_help(chat_id)
-    elif cmd == "/price":
-        cmd_price(chat_id)
-    elif cmd == "/alert":
-        cmd_alert(chat_id, args, state)
-    elif cmd in ("/alerts", "/list"):
-        cmd_alerts(chat_id, state)
-    elif cmd == "/delete":
-        cmd_delete(chat_id, args, state)
-    elif parts:
-        send(chat_id, "Try /price or /help.")
+    if cmd.startswith("/"):
+        state["pending"].pop(str(chat_id), None)
+        if cmd == "/start":
+            cmd_start(chat_id)
+        elif cmd == "/help":
+            cmd_help(chat_id)
+        elif cmd == "/price":
+            cmd_price(chat_id)
+        elif cmd in ("/add", "/chart"):
+            cmd_add(chat_id, state)
+        elif cmd == "/alert":
+            cmd_alert(chat_id, args, state)
+        elif cmd in ("/alerts", "/list"):
+            cmd_alerts(chat_id, state)
+        elif cmd == "/delete":
+            cmd_delete(chat_id, args, state)
+        elif parts:
+            send(chat_id, "Try /price, /add or /help.")
+        return
+
+    # a plain number after the \u270e button: arm that level
+    pending = state["pending"].pop(str(chat_id), None)
+    if pending:
+        level = parse_level(text)
+        if level is None:
+            state["pending"][str(chat_id)] = pending    # keep waiting
+            send(chat_id, "Send just the number — e.g. 3850 or 3850.5.")
+            return
+        symbol = pending.get("symbol", "XAU")
+        price = get_price(symbol)
+        if price is None:
+            send(chat_id, "Couldn't fetch the price — try again in a moment.")
+            return
+        direction = "above" if level > price else "below"
+        add_level_alert(chat_id, state, symbol, level, direction)
+        return
+
+    if parts:
+        send(chat_id, "Try /price, /add or /help.")
 
 
 def process_updates(state, updates):
@@ -559,6 +896,7 @@ def check_alerts(state, cache):
         cache[symbol] = time.time()
         if price is None:
             continue
+        remember_price(state, symbol, price)
         for a in [a for a in state["alerts"] if a["symbol"] == symbol]:
             if a.get("kind") == "pct":
                 change = (price - a["ref"]) / a["ref"] * 100
@@ -620,6 +958,10 @@ def main():
     state = load_state()
     log(f"started: {len(state['alerts'])} alert(s), offset {state['offset']}, "
         f"window {RUN_MINUTES:.0f} min")
+    try:
+        log(f"chart history: {len(fetch_history('XAU', state))} point(s) ready")
+    except Exception:
+        log("chart history: probe failed")
 
     started = time.time()
     stop_at = time.monotonic() + RUN_MINUTES * 60

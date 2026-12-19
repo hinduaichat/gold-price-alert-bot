@@ -42,10 +42,12 @@ METAL_NAMES = {"XAU": "gold", "XAG": "silver"}
 PIP = {"XAU": 0.10, "XAG": 0.01}   # USD per pip
 DEFAULT_NEAR_PIPS = 50
 
-# /add chart: public hourly history for the 30-day seed, and the bot's
+# /add chart: public history from ounce-backed tokens (PAXG gold, KAG
+# silver — both trade around the clock, no API key needed), and the bot's
 # own price samples as the self-contained fallback
-COINGECKO_CHART = ("https://api.coingecko.com/api/v3/coins/pax-gold/"
-                   "market_chart?vs_currency=usd&days=30")
+COINGECKO_COINS = {"XAU": "pax-gold", "XAG": "kinesis-silver"}
+COINGECKO_CHART = ("https://api.coingecko.com/api/v3/coins/{coin}/"
+                   "market_chart?vs_currency=usd&days={days}")
 YAHOO_CHART = ("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
                "?range=1mo&interval=1d")
 STOOQ_CSV = "https://stooq.com/q/d/l/?s={ticker}&i=d"
@@ -53,6 +55,8 @@ YAHOO_TICKERS = {"XAU": "GC=F", "XAG": "SI=F"}
 STOOQ_TICKERS = {"XAU": "xauusd", "XAG": "xagusd"}
 HISTORY_KEEP = 720          # points kept per metal
 SAMPLE_MIN_GAP = 300        # s between stored samples
+CHART_RANGES = {1: "24 hours", 7: "7 days", 30: "30 days"}
+RANGE_TTL = {1: 600, 7: 1800, 30: 3600}   # cache seconds per range
 
 LEVEL_ABOVE = {"above", "over", ">", ">=", "\u2265", "higher"}
 LEVEL_BELOW = {"below", "under", "<", "<=", "\u2264", "lower"}
@@ -143,6 +147,15 @@ def send(chat_id, text, buttons=None):
     return tg_call("sendMessage", **params)
 
 
+def send_html(chat_id, text, buttons=None):
+    # only for static text we fully control (/start, /help): no user input
+    params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+              "disable_web_page_preview": True}
+    if buttons:
+        params["reply_markup"] = {"inline_keyboard": buttons}
+    return tg_call("sendMessage", **params)
+
+
 def tg_upload(method, file_field, file_path, fields):
     """POST a multipart form (files can't travel as JSON)."""
     boundary = "----xau-alt-bot-" + uuid.uuid4().hex
@@ -208,15 +221,30 @@ def remember_price(state, symbol, price):
         del hist[:len(hist) - HISTORY_KEEP]
 
 
-def coingecko_history(symbol):
-    """Hourly gold prices via PAXG, a token that tracks one troy ounce;
-    no key needed and friendly to datacenter IPs."""
-    if symbol != "XAU":
+def coingecko_history(symbol, days=30):
+    """Metal prices via ounce-backed tokens (PAXG gold, KAG silver);
+    no key needed and friendly to datacenter IPs. Small token markets
+    throw the occasional thin-print spike, so one-point outliers that
+    sit far from both their neighbours are dropped."""
+    coin = COINGECKO_COINS.get(symbol)
+    if not coin:
         return []
     try:
-        data = http_json(COINGECKO_CHART, timeout=10, retries=2)
+        data = http_json(COINGECKO_CHART.format(coin=coin, days=days),
+                         timeout=10, retries=2)
         points = [(int(ms) / 1000, float(p))
                   for ms, p in (data.get("prices") or []) if p]
+
+        if len(points) > 2:
+            cleaned = points[:1]
+            for i in range(1, len(points) - 1):
+                nxt = points[i + 1][1]
+                ref = (cleaned[-1][1] + nxt) / 2
+                if abs(points[i][1] - ref) > 0.08 * ref:
+                    continue      # thin print: far from both sides
+                cleaned.append(points[i])
+            cleaned.append(points[-1])
+            points = cleaned
         log(f"chart history: {len(points)} point(s) from coingecko")
         return points[-HISTORY_KEEP:]
     except Exception as e:
@@ -268,27 +296,41 @@ def stooq_history(symbol):
         return []
 
 
-_history_cache = {}   # symbol -> {"points": [(epoch, price)], "at": stamp}
+_history_cache = {}   # (symbol, days) -> {"points": [(epoch, price)], "at": stamp}
 
 
-def fetch_history(symbol, state):
-    """(epoch, price) points for the chart: our own samples once they
-    span a full day, else public hourly data (cached for an hour, so a
-    rate-limited API can't break /add), else whatever we have."""
+def fetch_history(symbol, state, days=30):
+    """(epoch, price) points for the chart. The daily view runs on our own
+    gold-api samples once they cover a day; wider views come from public
+    data, cached per range so a rate-limited API can't break /add."""
+    now = time.time()
     own = [(p[0], p[1]) for p in state.get("history", {}).get(symbol, [])]
-    if len(own) >= 5 and own[-1][0] - own[0][0] >= 86400:
-        return own[-HISTORY_KEEP:]
-    hit = _history_cache.get(symbol)
-    if hit and time.time() - hit["at"] < 3600:
+    window = [p for p in own if p[0] >= now - days * 86400]
+    if days == 1 and len(own) >= 5 and own[-1][0] - own[0][0] >= 86400:
+        return window[-288:]
+    hit = _history_cache.get((symbol, days))
+    if hit and now - hit["at"] < RANGE_TTL[days]:
         return hit["points"]
-    for source in (coingecko_history, yahoo_history, stooq_history):
-        points = source(symbol)
-        if len(points) >= 5:
-            _history_cache[symbol] = {"points": points, "at": time.time()}
-            return points
-    if hit:
-        return hit["points"]     # past its hour, but real beats nothing
-    return own
+    points = coingecko_history(symbol, days)
+    if len(points) < 5 and days == 30:      # daily-data-only fallbacks
+        for source in (yahoo_history, stooq_history):
+            points = source(symbol)
+            if len(points) >= 5:
+                break
+    if len(points) < 5:                     # slice a wider cached range
+        for wider in (30, 7):
+            if wider > days:
+                cached = _history_cache.get((symbol, wider))
+                if cached:
+                    points = [p for p in cached["points"]
+                              if p[0] >= now - days * 86400]
+                    break
+    if len(points) < 5 and hit:
+        points = hit["points"]              # past its hour, real beats nothing
+    if len(points) >= 5:
+        _history_cache[(symbol, days)] = {"points": points, "at": now}
+        return points
+    return window
 
 
 def level_step(symbol):
@@ -312,22 +354,31 @@ def pick_levels(symbol, price):
     return below, above
 
 
-def level_buttons(symbol, levels):
-    """Keyboard for /add: the six levels, plus typed-input and metal swap."""
+def level_buttons(symbol, levels, armed=frozenset(), days=30):
+    """Keyboard for /add: the six levels (✓ when already armed), the
+    chart ranges, typed-input and the metal swap."""
     below, above = levels
     fmt = "{:,.0f}" if symbol == "XAU" else "{:,.2f}"
+
+    def key(level):
+        mark = "\u2713 " if level in armed else ""
+        return f"{mark}${fmt.format(level)}"
+
     rows = []
     if below:
-        rows.append([{"text": f"\u25bc ${fmt.format(l)}",
+        rows.append([{"text": f"\u25bc {key(l)}",
                       "callback_data": f"lvl {symbol} {l:g}"} for l in below])
     if above:
-        rows.append([{"text": f"\u25b2 ${fmt.format(l)}",
+        rows.append([{"text": f"\u25b2 {key(l)}",
                       "callback_data": f"lvl {symbol} {l:g}"} for l in above])
+    rows.append([{"text": f"\u25c9 {label}" if d == days else label,
+                  "callback_data": f"rng {symbol} {d}"}
+                 for label, d in (("1D", 1), ("1W", 7), ("1M", 30))])
     other = "XAG" if symbol == "XAU" else "XAU"
     rows.append([
         {"text": "\u270e Type a level", "callback_data": f"custom {symbol}"},
         {"text": f"\u21c4 {METAL_NAMES[other].capitalize()}",
-         "callback_data": f"chart {other}"},
+         "callback_data": f"chart {other} {days}"},
     ])
     return rows
 
@@ -341,7 +392,7 @@ def anchor(points, price):
     return [(t, p + shift) for t, p in points]
 
 
-def draw_chart(symbol, price, levels, points):
+def draw_chart(symbol, price, levels, points, armed=()):
     """Render the /add chart PNG, or None when there isn't enough data."""
     if len(points) < 5:
         return None
@@ -359,54 +410,71 @@ def draw_chart(symbol, price, levels, points):
     times = [datetime.fromtimestamp(t, tz=timezone.utc) for t, _ in points]
     closes = [p for _, p in points]
     name = METAL_NAMES[symbol]
-    color = "#b8860b" if symbol == "XAU" else "#607d8b"
+    line_c = "#f0b429" if symbol == "XAU" else "#9db8cc"
     fmt = "{:,.0f}" if symbol == "XAU" else "{:,.2f}"
+    step = level_step(symbol)
+    # skip armed alerts that would collide with another label on the right
+    drawn = [a for a in armed
+             if abs(a - price) >= 0.25 * step
+             and not any(abs(a - p) < 0.25 * step for p in levels[0] + levels[1])]
 
     fig, ax = plt.subplots(figsize=(10.0, 5.2), dpi=120)
+    fig.patch.set_facecolor("#131722")
+    ax.set_facecolor("#131722")
     fig.subplots_adjust(left=0.09, right=0.91, top=0.90, bottom=0.11)
-    all_levels = [l for l in levels[0] + levels[1]]
+    all_levels = [l for l in levels[0] + levels[1]] + list(armed)
     lo = min(min(closes), min(all_levels))
     hi = max(max(closes), max(all_levels))
     pad = (hi - lo) * 0.06 or 1.0
     ax.set_ylim(lo - pad, hi + pad)
 
-    ax.plot(times, closes, color=color, linewidth=1.8, zorder=3,
+    ax.plot(times, closes, color=line_c, linewidth=1.8, zorder=3,
             solid_capstyle="round")
-    ax.plot(times[-1], closes[-1], "o", color=color, markersize=4.5, zorder=4)
-    ax.fill_between(times, closes, lo - pad, color=color, alpha=0.07, zorder=1)
-    ax.axhline(price, color="#c0392b", linewidth=1.1, alpha=0.85, zorder=2)
+    ax.plot(times[-1], closes[-1], "o", color=line_c, markersize=4.5, zorder=4)
+    ax.fill_between(times, closes, lo - pad, color=line_c, alpha=0.12, zorder=1)
+    ax.axhline(price, color="#ef5350", linewidth=1.1, alpha=0.9, zorder=2)
 
     # level lines: \u25bc marks alerts below the live price, \u25b2 above it
     for arrow, group in (("\u25bc", levels[0]), ("\u25b2", levels[1])):
         for level in group:
-            ax.axhline(level, color="#7a7a7a", linewidth=0.8,
+            ax.axhline(level, color="#5d6673", linewidth=0.8,
                        linestyle=(0, (3, 3)), zorder=2)
             ax.annotate(f"{arrow} ${fmt.format(level)}", xy=(1.006, level),
                         xycoords=("axes fraction", "data"), va="center",
-                        fontsize=8.5, color="#555555", annotation_clip=False)
+                        fontsize=8.5, color="#b2b5be", annotation_clip=False)
+
+    # the user's armed alerts, \u25c6 marked, in teal
+    for level in drawn:
+        ax.axhline(level, color="#26a69a", linewidth=1.0,
+                   linestyle=(0, (4, 2)), zorder=2.5)
+        ax.annotate(f"\u25c6 ${fmt.format(level)}", xy=(1.006, level),
+                    xycoords=("axes fraction", "data"), va="center",
+                    fontsize=8.5, color="#26a69a", annotation_clip=False)
+
     ax.annotate(f"now ${fmt.format(price)}", xy=(1.006, price),
                 xycoords=("axes fraction", "data"), va="center",
-                fontsize=9, color="#c0392b", annotation_clip=False)
+                fontsize=9, color="#ef5350", annotation_clip=False)
 
     ax.yaxis.set_major_formatter(FuncFormatter(
         lambda v, _: f"{v:,.2f}" if symbol == "XAG" else f"{v:,.0f}"))
     ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=8))
     ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(
         mdates.AutoDateLocator()))
-    ax.grid(axis="y", color="#dddddd", linewidth=0.6)
+    ax.tick_params(colors="#b2b5be", labelsize=8.5)
+    ax.grid(axis="y", color="#2a2e39", linewidth=0.6)
     ax.set_axisbelow(True)
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
-    ax.spines["bottom"].set_color("#bbbbbb")
+    ax.spines["bottom"].set_color("#434651")
     hours = (times[-1] - times[0]).total_seconds() / 3600
     span = f"last {max(1, round(hours))} hours" if hours < 48 \
         else f"last {round(hours / 24)} days"
     chg = (closes[-1] / closes[0] - 1) * 100
     ax.set_title(f"{name.capitalize()} ({symbol}/USD), {span} · {chg:+.1f}%",
-                 fontsize=12, loc="left", pad=10)
+                 fontsize=12, loc="left", pad=10, color="#d1d4dc")
 
     out = Path(tempfile.gettempdir()) / f"chart_{symbol}.png"
-    fig.savefig(out)
+    fig.savefig(out, facecolor=fig.get_facecolor())
     plt.close(fig)
     return out
 
@@ -572,15 +640,18 @@ def parse_alert(args):
 # ------------------------------------------------------------------ commands
 
 def cmd_start(chat_id):
-    send(chat_id, (
-        "XauAltBot — gold & silver price alerts, free and always on.\n\n"
-        "/add — chart with tappable levels, pick one to arm an alert\n"
-        "/price — live prices\n"
+    send_html(chat_id, (
+        "XauAltBot — gold &amp; silver price alerts, free and always on.\n\n"
+        "<b>Chart</b>\n"
+        "/add — real chart, tap a level to arm an alert (1D / 1W / 1M)\n\n"
+        "<b>Prices</b>\n"
+        "/price — live gold &amp; silver\n\n"
+        "<b>Alerts</b>\n"
         "/alert above 2700 — ping when gold reaches $2,700\n"
         "/alert below 2650 — ping when gold falls to $2,650\n"
         "/alert silver above 50 — same for silver\n"
         "/alert up 1% — ping on a 1% rise from now\n"
-        "/alert down 0.5% — ping on a 0.5% drop\n"
+        "/alert down 0.5% — on a 0.5% drop\n"
         "/alerts — your alerts, live distance, \u2715 delete buttons\n"
         "/delete 3 — remove an alert\n\n"
         "Level alerts give you a heads-up when price comes within 50 pips "
@@ -589,17 +660,16 @@ def cmd_start(chat_id):
 
 
 def cmd_help(chat_id):
-    send(chat_id, (
-        "Commands:\n"
-        "/add — chart of recent prices, tap a level to arm it\n"
-        "/price — live gold & silver prices\n"
-        "/alert above|below <price> [near <pips>] [gold|silver]\n"
-        "  /alert above 2700\n"
-        "  /alert silver below 45\n"
-        "  /alert above 2700 near 30\n"
-        "/alert up|down <pct>% — e.g. /alert up 1%, /alert down 0.5%\n"
+    send_html(chat_id, (
+        "<b>Commands</b>\n"
+        "/add [silver] [1d|1w|1m] — real chart, tap a level to arm it\n"
+        "/price — live gold &amp; silver prices\n"
+        "/alert above|below &lt;price&gt; [near &lt;pips&gt;] [gold|silver]\n"
+        "  /alert above 2700 · /alert silver below 45 · /alert above 2700 near 30\n"
+        "/alert up|down &lt;pct&gt;% — e.g. /alert up 1%, /alert down 0.5%\n"
         "/alerts — your alerts, with \u2715 delete buttons\n"
-        "/delete <id> — remove an alert\n\n"
+        "/delete &lt;id&gt; — remove an alert\n\n"
+        "<b>How alerts work</b>\n"
         "Level alerts warn once within 50 pips ($5 gold, $0.50 silver) of the "
         "level, then fire on the cross. Percentage alerts track the move from "
         "the moment you set them. All alerts are one-shot: they remove "
@@ -675,7 +745,7 @@ def cmd_alert(chat_id, args, state):
                     spec["direction"], spec["near"])
 
 
-def cmd_add(chat_id, state, symbol="XAU"):
+def cmd_add(chat_id, state, symbol="XAU", days=30):
     """Chart with tappable levels: /add is the quickest way to arm one."""
     price = get_price(symbol)
     if price is None:
@@ -683,12 +753,15 @@ def cmd_add(chat_id, state, symbol="XAU"):
         return
     remember_price(state, symbol, price)
     levels = pick_levels(symbol, price)
+    armed = {a["price"] for a in state["alerts"]
+             if a["chat_id"] == chat_id and a["symbol"] == symbol
+             and a.get("kind", "level") == "level"}
     caption = (f"{METAL_NAMES[symbol].capitalize()} at {fmt_money(price)} — "
-               f"\u25b2 levels above the price, \u25bc below; tap to arm "
-               f"(\u270e to type one).")
-    buttons = level_buttons(symbol, levels)
-    points = fetch_history(symbol, state)
-    chart = draw_chart(symbol, price, levels, points)
+               f"{CHART_RANGES[days]} · \u25b2 above the price, \u25bc below; "
+               f"tap to arm (\u270e to type one).")
+    buttons = level_buttons(symbol, levels, armed, days)
+    points = fetch_history(symbol, state, days)
+    chart = draw_chart(symbol, price, levels, points, sorted(armed))
     if chart:
         send_photo(chat_id, chart, caption, buttons)
     else:
@@ -786,10 +859,30 @@ def handle_callback(query, state):
                       "(e.g. 3850 or 3850.5).")
         return
 
-    # /add: swap the chart to the other metal
-    if data.startswith("chart "):
+    # /add: switch the chart range (1D / 1W / 1M)
+    if data.startswith("rng "):
+        parts = data.split()
+        symbol = parts[1] if len(parts) > 1 else "XAU"
+        try:
+            days = int(parts[2])
+        except (IndexError, ValueError):
+            days = 30
         answer()
-        cmd_add(chat_id, state, data.split()[1])
+        cmd_add(chat_id, state, symbol,
+                days if days in CHART_RANGES else 30)
+        return
+
+    # /add: swap the chart to the other metal, keeping the range
+    if data.startswith("chart "):
+        parts = data.split()
+        symbol = parts[1] if len(parts) > 1 else "XAU"
+        try:
+            days = int(parts[2])
+        except (IndexError, ValueError):
+            days = 30
+        answer()
+        cmd_add(chat_id, state, symbol,
+                days if days in CHART_RANGES else 30)
         return
 
     toast = ""
@@ -863,7 +956,18 @@ def handle_update(update, state):
         elif cmd == "/price":
             cmd_price(chat_id)
         elif cmd in ("/add", "/chart"):
-            cmd_add(chat_id, state)
+            symbol, days = "XAU", 30
+            for a in args:
+                tok = a.lower()
+                if tok in METAL_ALIASES:
+                    symbol = METAL_ALIASES[tok]
+                elif tok in ("1d", "d1", "day"):
+                    days = 1
+                elif tok in ("1w", "w1", "week"):
+                    days = 7
+                elif tok in ("1m", "m1", "mo", "month"):
+                    days = 30
+            cmd_add(chat_id, state, symbol, days)
         elif cmd == "/alert":
             cmd_alert(chat_id, args, state)
         elif cmd in ("/alerts", "/list"):
@@ -930,6 +1034,7 @@ def check_alerts(state, cache):
         if time.time() - cache.get("XAU", 0) >= HEARTBEAT_INTERVAL:
             price = get_price("XAU")
             if price is not None:
+                remember_price(state, "XAU", price)   # keep building history
                 log(f"heartbeat: gold at {fmt_money(price)}, no alerts")
             cache["XAU"] = time.time()
         return
@@ -995,6 +1100,18 @@ def request_shutdown(signum, _frame):
     shutdown_requested = True
 
 
+def set_my_commands():
+    """The '/' command menu in Telegram clients; harmless to repeat."""
+    tg_call("setMyCommands", commands=[
+        {"command": "add", "description": "Chart — tap a level to arm"},
+        {"command": "price", "description": "Live gold & silver prices"},
+        {"command": "alerts", "description": "Your alerts"},
+        {"command": "alert", "description": "Set an alert — e.g. above 2700"},
+        {"command": "delete", "description": "Delete an alert"},
+        {"command": "help", "description": "How the bot works"},
+    ])
+
+
 def main():
     if not TELEGRAM_TOKEN:
         sys.exit("TELEGRAM_BOT_TOKEN is not set")
@@ -1004,6 +1121,7 @@ def main():
     state = load_state()
     log(f"started: {len(state['alerts'])} alert(s), offset {state['offset']}, "
         f"window {RUN_MINUTES:.0f} min")
+    set_my_commands()
     try:
         log(f"chart history: {len(fetch_history('XAU', state))} point(s) ready")
     except Exception:

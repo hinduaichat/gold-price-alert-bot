@@ -1,0 +1,19 @@
+name: probe
+
+# temporary: checks which /add chart history sources are reachable
+# from a GitHub runner, then gets removed again
+on:
+  workflow_dispatch
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: curl the history sources
+        run: |
+          echo "=== yahoo GC=F:"
+          curl -sS --max-time 12 "https://query1.finance.yahoo.com/v8/finance/chart/GC=F?range=1mo&interval=1d" | head -c 180
+          echo
+          echo "=== stooq xauusd:"
+          curl -sS --max-time 12 "https://stooq.com/q/d/l/?s=xauusd&i=d" | tail -2
+          echo "=== done"

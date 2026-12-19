@@ -44,6 +44,8 @@ DEFAULT_NEAR_PIPS = 50
 
 # /add chart: public daily history for the 30-day seed, and the bot's
 # own hourly samples as the self-contained fallback
+COINGECKO_CHART = ("https://api.coingecko.com/api/v3/coins/pax-gold/"
+                   "market_chart?vs_currency=usd&days=30&interval=daily")
 YAHOO_CHART = ("https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
                "?range=1mo&interval=1d")
 STOOQ_CSV = "https://stooq.com/q/d/l/?s={ticker}&i=d"
@@ -206,6 +208,22 @@ def remember_price(state, symbol, price):
         del hist[:len(hist) - HISTORY_KEEP]
 
 
+def coingecko_history(symbol):
+    """Daily gold closes via PAXG, a token that tracks one troy ounce;
+    no key needed and friendly to datacenter IPs."""
+    if symbol != "XAU":
+        return []
+    try:
+        data = http_json(COINGECKO_CHART, timeout=8, retries=1)
+        points = [(int(ms) / 1000, float(p))
+                  for ms, p in (data.get("prices") or []) if p]
+        log(f"chart history: {len(points)} point(s) from coingecko")
+        return points[-30:]
+    except Exception as e:
+        log(f"chart history: coingecko failed ({e})")
+        return []
+
+
 def yahoo_history(symbol):
     """Daily closes from Yahoo's chart endpoint; needs no key."""
     try:
@@ -256,7 +274,7 @@ def fetch_history(symbol, state):
     own = [(p[0], p[1]) for p in state.get("history", {}).get(symbol, [])]
     if len(own) >= 48:
         return own[-HISTORY_KEEP:]
-    for source in (yahoo_history, stooq_history):
+    for source in (coingecko_history, yahoo_history, stooq_history):
         points = source(symbol)
         if len(points) >= 5:
             return points

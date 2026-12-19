@@ -118,10 +118,13 @@ def tg_call(method, **params):
     return None
 
 
-def send(chat_id, text):
+def send(chat_id, text, buttons=None):
     # plain text: parse_mode would reject literal "<id>" etc. in the help
-    tg_call("sendMessage", chat_id=chat_id, text=text,
-            disable_web_page_preview=True)
+    params = {"chat_id": chat_id, "text": text,
+              "disable_web_page_preview": True}
+    if buttons:
+        params["reply_markup"] = {"inline_keyboard": buttons}
+    return tg_call("sendMessage", **params)
 
 
 def get_price(symbol):
@@ -302,7 +305,7 @@ def cmd_start(chat_id):
         "/alert silver above 50 — same for silver\n"
         "/alert up 1% — ping on a 1% rise from now\n"
         "/alert down 0.5% — ping on a 0.5% drop\n"
-        "/alerts — your alerts, with live distance to each level\n"
+        "/alerts — your alerts, live distance, \u2715 delete buttons\n"
         "/delete 3 — remove an alert\n\n"
         "Level alerts give you a heads-up when price comes within 50 pips "
         "of your level, before it's hit. Prices: gold-api.com."
@@ -318,7 +321,7 @@ def cmd_help(chat_id):
         "  /alert silver below 45\n"
         "  /alert above 2700 near 30\n"
         "/alert up|down <pct>% — e.g. /alert up 1%, /alert down 0.5%\n"
-        "/alerts — list your alerts\n"
+        "/alerts — your alerts, with \u2715 delete buttons\n"
         "/delete <id> — remove an alert\n\n"
         "Level alerts warn once within 50 pips ($5 gold, $0.50 silver) of the "
         "level, then fire on the cross. Percentage alerts track the move from "
@@ -386,20 +389,39 @@ def cmd_alert(chat_id, args, state):
     commit_state(state, f"alert #{alert['id']} set")
 
 
-def cmd_alerts(chat_id, state):
+def button_label(alert):
+    """Short text for the delete button under /alerts."""
+    name = METAL_NAMES[alert["symbol"]]
+    if alert.get("kind") == "pct":
+        return (f"\u2715 #{alert['id']} {name} {alert['direction']} "
+                f"{alert['pct']:g}%")
+    arrow = "\u2265" if alert["direction"] == "above" else "\u2264"
+    return f"\u2715 #{alert['id']} {name} {arrow} ${alert['price']:g}"
+
+
+def alerts_payload(chat_id, state):
+    """The /alerts listing text plus one delete button row per alert."""
     mine = [a for a in state["alerts"] if a["chat_id"] == chat_id]
     if not mine:
-        send(chat_id, "No alerts yet — try /alert above 2700 or /alert up 1%.")
-        return
+        return "No alerts yet — try /alert above 2700 or /alert up 1%.", None
     prices = {}
     for a in mine:
         if a["symbol"] not in prices:
             prices[a["symbol"]] = get_price(a["symbol"])
     lines = ["Your alerts:"]
+    rows = []
     for a in mine:
         lines.append(describe(a, prices.get(a["symbol"])))
-    lines.append("/delete <id> removes one")
-    send(chat_id, "\n".join(lines))
+        rows.append([{"text": button_label(a),
+                      "callback_data": f"del {a['id']}"}])
+    lines.append("Tap \u2715 to delete (or /delete <id>).")
+    rows.append([{"text": "\u2715 Delete all", "callback_data": "delall"}])
+    return "\n".join(lines), rows
+
+
+def cmd_alerts(chat_id, state):
+    text, rows = alerts_payload(chat_id, state)
+    send(chat_id, text, buttons=rows)
 
 
 def cmd_delete(chat_id, args, state):
@@ -416,7 +438,56 @@ def cmd_delete(chat_id, args, state):
     send(chat_id, f"No alert #{alert_id} of yours — see /alerts")
 
 
+def handle_callback(query, state):
+    """A tap on a delete button under an /alerts listing."""
+    data = query.get("data") or ""
+    message = query.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id") \
+        or (query.get("from") or {}).get("id")
+    if not chat_id:
+        return
+    toast = ""
+    changed = False
+    if data == "delall":
+        mine = [a for a in state["alerts"] if a["chat_id"] == chat_id]
+        for a in mine:
+            state["alerts"].remove(a)
+        if mine:
+            toast = f"Deleted {len(mine)} alert(s)"
+            changed = True
+            commit_state(state, f"all {len(mine)} alerts deleted")
+        else:
+            toast = "Nothing to delete"
+    elif data.startswith("del "):
+        try:
+            alert_id = int(data[4:])
+        except ValueError:
+            alert_id = -1
+        removed = next((a for a in state["alerts"]
+                        if a["id"] == alert_id and a["chat_id"] == chat_id),
+                       None)
+        if removed:
+            state["alerts"].remove(removed)
+            toast = f"Deleted #{alert_id}"
+            changed = True
+            commit_state(state, f"alert #{alert_id} deleted")
+        else:
+            toast = "Already gone or not yours"
+    if query.get("id"):
+        tg_call("answerCallbackQuery", callback_query_id=query["id"],
+                text=toast)
+    if changed and message.get("message_id"):
+        text, rows = alerts_payload(chat_id, state)
+        tg_call("editMessageText", chat_id=chat_id,
+                message_id=message["message_id"], text=text,
+                disable_web_page_preview=True,
+                reply_markup={"inline_keyboard": rows or []})
+
+
 def handle_update(update, state):
+    if "callback_query" in update:
+        handle_callback(update["callback_query"], state)
+        return
     message = update.get("message") or {}
     chat_id = message.get("chat", {}).get("id")
     if not chat_id:
@@ -455,16 +526,19 @@ def process_updates(state, updates):
 # ------------------------------------------------------------------ engine
 
 def fire(alert, price):
+    """Ping once; the caller removes the alert once delivery succeeded."""
     name = METAL_NAMES[alert["symbol"]]
     if alert.get("kind") == "pct":
         change = (price - alert["ref"]) / alert["ref"] * 100
-        send(alert["chat_id"], f"Alert #{alert['id']}: {name} {change:+.2f}% since "
-                               f"set, now {fmt_money(price)} "
-                               f"(from {fmt_money(alert['ref'])}).")
+        text = (f"Alert #{alert['id']}: {name} {change:+.2f}% since "
+                f"set, now {fmt_money(price)} (from {fmt_money(alert['ref'])}).")
     else:
-        send(alert["chat_id"], f"Alert #{alert['id']}: {name} crossed "
-                               f"{fmt_money(alert['price'])}, now {fmt_money(price)}.")
+        text = (f"Alert #{alert['id']}: {name} crossed "
+                f"{fmt_money(alert['price'])}, now {fmt_money(price)}.")
+    result = send(alert["chat_id"],
+                  text + "\nAlert removed — set a new one any time.")
     log(f"alert #{alert['id']} fired at {fmt_money(price)}")
+    return result
 
 
 def check_alerts(state, cache):
@@ -491,16 +565,16 @@ def check_alerts(state, cache):
                 hit = change >= a["pct"] if a["direction"] == "up" \
                     else change <= -a["pct"]
                 if hit:
-                    fire(a, price)
-                    state["alerts"].remove(a)
-                    changed = True
+                    if fire(a, price):
+                        state["alerts"].remove(a)
+                        changed = True
                 continue
             crossed = price >= a["price"] if a["direction"] == "above" \
                 else price <= a["price"]
             if crossed:
-                fire(a, price)
-                state["alerts"].remove(a)
-                changed = True
+                if fire(a, price):
+                    state["alerts"].remove(a)
+                    changed = True
                 continue
             distance = abs(a["price"] - price)
             band = a.get("near_pips", DEFAULT_NEAR_PIPS) * PIP[symbol]
@@ -520,7 +594,8 @@ def check_alerts(state, cache):
 # ------------------------------------------------------------------ main
 
 def get_updates(offset):
-    params = {"timeout": POLL_TIMEOUT, "allowed_updates": ["message"]}
+    params = {"timeout": POLL_TIMEOUT,
+              "allowed_updates": ["message", "callback_query"]}
     if offset:
         params["offset"] = offset
     result = tg_call("getUpdates", **params)
